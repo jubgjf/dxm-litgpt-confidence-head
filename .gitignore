@@ -9,10 +9,8 @@ dist
 .vscode
 
 # data
-data
-datasets
-!litgpt/data
-!tests/data
+/data
+/datasets
 checkpoints
 out
 wandb
@@ -22,3 +20,5 @@ events.out.tfevents*
 **/custom_finetuning_dataset.json
 client.py
 **/custom_texts/
+
+/separability_analysis

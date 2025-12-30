@@ -67,6 +67,10 @@ class Config:
     # credit https://arxiv.org/pdf/2305.13245.pdf
     n_query_groups: Optional[int] = None
     attn_bias: bool = False
+    # Separate bias control for attention output projection (o_proj).
+    # If None (default), uses attn_bias value. Seed-OSS sets this to False
+    # while keeping attn_bias=True for qkv projections.
+    attn_out_bias: Optional[bool] = None
     attention_scores_scalar: Optional[int] = None
     sliding_window_size: Optional[int] = None
     sliding_window_indices: Optional[List] = None
@@ -74,6 +78,8 @@ class Config:
     # `torch.nn.functional.scaled_dot_product_attention` (which implements
     # Flash attention), may result in higher memory and runtime footprint.
     attention_logit_softcapping: Optional[float] = None
+    # Residual dropout applied to attention and MLP outputs (Seed-OSS)
+    residual_dropout: float = 0.0
     # Rotary position embedding (RoPE)
     rope_base: int = 10000
     rotary_percentage: float = 0.25
@@ -105,6 +111,13 @@ class Config:
     # If not provided, rope_theta will be used for both local and global attention.
     rope_local_base_freq: Optional[float] = None
     rope_indices: Optional[List] = None
+    # Confidence head for regression tasks
+    use_confidence_head: bool = False
+    confidence_head_type: Literal["linear", "mlp-v1", "mlp-v2", "llama-mlp", "gated", "gated-v2", "gated-v3"] = "linear"
+    confidence_head_num_gates: int = 4
+    confidence_head_dropout: float = 0.0
+    # For pairwise training: use raw scores instead of sigmoid (required for BT loss)
+    use_raw_scores: bool = False
 
     def __post_init__(self):
         if not self.name:
@@ -2672,6 +2685,27 @@ configs.extend(qwq)
 # Qwen3
 ##########
 qwen_3 = [
+    dict(
+        name="qwen3-tiny-random",
+        hf_config=dict(org="tiny-random", name="qwen3"),
+        block_size=40960,
+        vocab_size=151643,
+        padded_vocab_size=151936,
+        n_layer=2,
+        n_head=2,
+        n_embd=64,
+        n_query_groups=1,
+        rotary_percentage=1.0,
+        parallel_residual=False,
+        bias=False,
+        norm_class_name="RMSNorm",
+        mlp_class_name="LLaMAMLP",
+        intermediate_size=128,
+        norm_eps=1e-6,
+        rope_base=1000000,
+        head_size=32,
+        norm_qk=True,
+    ),
     # https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json
     dict(
         name="Qwen3-0.6B{}",
@@ -3147,5 +3181,72 @@ r1_distill_llama = [
 ]
 
 configs.extend(r1_distill_llama)
+
+
+########################
+# ByteDance Seed-OSS
+########################
+# Seed-OSS is architecturally identical to Llama, just with residual_dropout during training
+# which LitGPT doesn't implement. Weight structure is the same as Llama.
+seed_oss = [
+    # Tiny test model (random weights)
+    dict(
+        name="SeedOss-tiny",
+        hf_config=dict(org="ByteDance-Seed", name="seed-oss-tiny-random"),
+        block_size=524288,
+        vocab_size=155136,
+        padded_vocab_size=155136,  # HF checkpoint is not padded, use vocab_size directly
+        n_layer=2,
+        n_head=8,
+        head_size=32,
+        n_embd=8,  # Note: tiny model has n_embd < n_head*head_size (unusual but valid for testing)
+        n_query_groups=4,
+        rotary_percentage=1.0,
+        parallel_residual=False,
+        bias=False,
+        attn_bias=True,  # attention_bias=true in HF config
+        attn_out_bias=False,  # attention_out_bias=false in HF config
+        norm_class_name="RMSNorm",
+        norm_eps=1e-6,
+        mlp_class_name="LLaMAMLP",
+        intermediate_size=32,
+        rope_base=10000000,
+        residual_dropout=0.1,  # Seed-OSS specific
+    ),
+    # https://huggingface.co/ByteDance-Seed/Seed-OSS-36B-Instruct/blob/main/config.json
+    dict(
+        name="SeedOss-36B{}",
+        hf_config=dict(org="ByteDance-Seed", name="Seed-OSS-36B{}"),
+        block_size=524288,
+        vocab_size=155136,
+        padded_vocab_size=155136,  # HF checkpoint not padded
+        n_layer=64,
+        n_head=80,
+        head_size=128,
+        n_embd=5120,
+        n_query_groups=8,
+        rotary_percentage=1.0,
+        parallel_residual=False,
+        bias=False,
+        attn_bias=True,
+        attn_out_bias=False,  # attention_out_bias=false in HF config
+        norm_class_name="RMSNorm",
+        norm_eps=1e-6,
+        mlp_class_name="LLaMAMLP",
+        intermediate_size=27648,
+        rope_base=10000000,
+        residual_dropout=0.1,  # Seed-OSS specific
+    ),
+]
+# Generate base and Instruct variants
+for c in seed_oss:
+    if "{}" in c["name"]:
+        for kind in ("", "-Instruct"):
+            copy = deepcopy(c)
+            copy["name"] = c["name"].format(kind)
+            copy["hf_config"]["name"] = c["hf_config"]["name"].format(kind)
+            configs.append(copy)
+    else:
+        configs.append(c)
 
 name_to_config = {config["name"]: config for config in configs}

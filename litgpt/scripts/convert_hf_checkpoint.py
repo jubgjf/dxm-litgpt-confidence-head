@@ -154,7 +154,11 @@ def copy_weights_hf_llama(
         "model.layers.{}.self_attn.q_proj.weight": None,
         "model.layers.{}.self_attn.k_proj.weight": None,
         "model.layers.{}.self_attn.v_proj.weight": None,
+        "model.layers.{}.self_attn.q_proj.bias": None,
+        "model.layers.{}.self_attn.k_proj.bias": None,
+        "model.layers.{}.self_attn.v_proj.bias": None,
         "model.layers.{}.self_attn.o_proj.weight": "transformer.h.{}.attn.proj.weight",
+        "model.layers.{}.self_attn.o_proj.bias": "transformer.h.{}.attn.proj.bias",
         "model.layers.{}.self_attn.rotary_emb.inv_freq": None,
         "model.layers.{}.post_attention_layernorm.weight": "transformer.h.{}.norm_2.weight",
         "model.layers.{}.post_attention_layernorm.bias": "transformer.h.{}.norm_2.bias",
@@ -203,7 +207,9 @@ def copy_weights_hf_llama(
         if progress_per_file is not None:
             pbar.update(progress_per_file)
 
-    if "lm_head.weight" not in state_dict:
+    # For tie_word_embeddings=True models, lm_head shares weights with embeddings
+    # Only copy if lm_head not already set AND wte exists
+    if "lm_head.weight" not in state_dict and "transformer.wte.weight" in state_dict:
         state_dict["lm_head.weight"] = state_dict["transformer.wte.weight"]
 
     for i in list(qkv_weights):
@@ -895,3 +901,9 @@ def convert_hf_checkpoint(
                 copy_fn(sd, hf_weights, saver=saver, dtype=dtype, debug_mode=debug_mode)
         print(f"Saving converted checkpoint to {checkpoint_dir}")
         saver.save(sd)
+
+
+if __name__ == "__main__":
+    from jsonargparse import CLI
+
+    CLI(convert_hf_checkpoint)

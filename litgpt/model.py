@@ -26,6 +26,18 @@ class GPT(nn.Module):
         self.config = config
 
         self.lm_head = nn.Linear(config.n_embd, config.padded_vocab_size, bias=config.lm_head_bias)
+        # Confidence head for regression tasks (outputs single scalar per sequence)
+        if config.use_confidence_head:
+            self.confidence_head = self._build_confidence_head(config)
+            # Build gated pooling module if needed (initialized here so params are saved/loaded)
+            pooling_mode = getattr(config, "confidence_pooling_mode", "last")
+            if pooling_mode == "gated":
+                self.gated_pooling = GatedPooling(config)
+            # For pairwise training: use raw scores instead of sigmoid
+            self.use_raw_scores = getattr(config, "use_raw_scores", False)
+            # Normalization buffers for mapping raw scores to [0, 1] during inference
+            self.register_buffer("reward_mean", torch.zeros(1), persistent=True)
+            self.register_buffer("reward_std", torch.ones(1), persistent=True)
         self.transformer = nn.ModuleDict(
             dict(
                 wte=nn.Embedding(config.padded_vocab_size, config.n_embd),
@@ -82,12 +94,48 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
+    def _build_confidence_head(self, config: Config) -> nn.Module:
+        head_type = config.confidence_head_type
+        if head_type == "linear":
+            return nn.Linear(config.n_embd, 1, bias=False)
+        if head_type == "mlp-v1":
+            hidden_dim = max(config.n_embd // 2, 128)
+            return nn.Sequential(
+                nn.Linear(config.n_embd, hidden_dim),
+                nn.GELU(),
+                nn.Linear(hidden_dim, 1),
+            )
+        if head_type == "mlp-v2":
+            hidden_dim = max(config.n_embd, 256)
+            bottleneck_dim = max(config.n_embd // 2, 128)
+            return nn.Sequential(
+                nn.Linear(config.n_embd, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(0.1),
+                nn.Linear(hidden_dim, bottleneck_dim),
+                nn.GELU(),
+                nn.Linear(bottleneck_dim, 1),
+            )
+        if head_type == "gated":
+            return GatedConfidenceHead(config)
+        if head_type == "gated-v2":
+            return GatedConfidenceHeadV2(config)
+        if head_type == "gated-v3":
+            return GatedConfidenceHeadV3(config)
+        if head_type == "llama-mlp":
+            return nn.Sequential(
+                LLaMAMLP(config, intermediate_size=config.intermediate_size),
+                nn.Linear(config.n_embd, 1, bias=False),
+            )
+        raise ValueError(f"Unknown confidence_head_type: {head_type}")
+
     def forward(
         self,
         idx: torch.Tensor,
         input_pos: Optional[torch.Tensor] = None,
         input_pos_maxp1: Optional[int] = None,
         lm_head_chunk_size: int = 0,
+        sequence_lengths: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """
         If `input_pos` is provided, the KV cache uses K and V vectors for
@@ -109,6 +157,8 @@ class GPT(nn.Module):
             input_pos_maxp1: Optional. See above.
             lm_head_chunk_size: Optional. If `lm_head_chunk_size > 0`, the final
                 `lm_head` computation is done in chunks of this size.
+            sequence_lengths: Optional. Length (number of non-pad tokens) for each
+                sequence in the batch when using the confidence head.
 
         Returns:
             Logit outputs, shape `(B, T, config.padded_vocab_size)`. If
@@ -169,6 +219,62 @@ class GPT(nn.Module):
             else:
                 x = block(x, cos, sin, mask, input_pos, input_pos_maxp1)
         x = self.transformer.ln_f(x)
+
+        # Confidence head mode: return confidence score for each sequence
+        if self.config.use_confidence_head:
+            # Determine pooling mode from config (default: "last")
+            pooling_mode = getattr(self.config, "confidence_pooling_mode", "last")
+
+            if pooling_mode == "mean":
+                # Mean pooling over all non-pad tokens
+                if sequence_lengths is not None:
+                    # Create mask: (B, T) with True for valid positions
+                    B, T_actual, D = x.shape
+                    seq_lens = sequence_lengths.reshape(-1).to(x.device, dtype=torch.long)
+                    # Clamp to valid range
+                    seq_lens = torch.clamp(seq_lens, min=1, max=T_actual)
+                    # Create position indices: (1, T)
+                    positions = torch.arange(T_actual, device=x.device).unsqueeze(0)  # (1, T)
+                    # Mask: (B, T) - True for valid tokens
+                    mask = positions < seq_lens.unsqueeze(1)  # (B, T)
+                    # Expand mask for hidden dim: (B, T, 1)
+                    mask_expanded = mask.unsqueeze(-1).float()
+                    # Sum of hidden states weighted by mask
+                    summed = (x * mask_expanded).sum(dim=1)  # (B, D)
+                    # Divide by actual sequence length to get mean
+                    pooled_hidden = summed / seq_lens.unsqueeze(-1).float()  # (B, D)
+                else:
+                    # No sequence lengths provided, average all tokens
+                    pooled_hidden = x.mean(dim=1)  # (B, D)
+            elif pooling_mode == "gated":
+                # Gated pooling: learn attention weights over positions
+                pooled_hidden = self.gated_pooling(x, sequence_lengths)
+            else:
+                # Default: use last non-pad token representation
+                if sequence_lengths is not None:
+                    seq_idx = sequence_lengths.reshape(-1).to(x.device, dtype=torch.long)
+                    seq_idx = torch.clamp(seq_idx, min=1, max=T) - 1
+                    gather_index = seq_idx.view(-1, 1, 1).expand(-1, 1, x.size(-1))
+                    pooled_hidden = x.gather(1, gather_index).squeeze(1)
+                else:
+                    pooled_hidden = x[:, -1, :]
+
+            # Confidence head output
+            raw_scores = self.confidence_head(pooled_hidden).squeeze(-1)  # (B,)
+
+            if self.use_raw_scores:
+                # Pairwise training mode: return raw scores for BT loss
+                # During inference (eval mode), optionally normalize to [0, 1]
+                if not self.training and (self.reward_std[0] > 1e-6):
+                    # Normalize then sigmoid for [0, 1] output
+                    normalized = (raw_scores - self.reward_mean[0]) / (self.reward_std[0] + 1e-8)
+                    return torch.sigmoid(normalized)
+                return raw_scores
+            else:
+                # Standard mode: sigmoid to map to [0, 1]
+                return torch.sigmoid(raw_scores)
+
+        # Standard language modeling mode
         clamp_head = (
             partial(do_softcapping, thresh=self.config.final_logit_softcapping)
             if self.config.final_logit_softcapping is not None
@@ -258,6 +364,151 @@ class GPT(nn.Module):
         self.mask_cache = None
         for block in self.transformer.h:
             block.attn.kv_cache = None
+
+
+class GatedConfidenceHead(nn.Module):
+    """Confidence head with feature selection gate inspired by gated attention."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        input_dim = config.n_embd
+        base_hidden = max(input_dim // 2, 128)
+        num_gates = max(1, getattr(config, "confidence_head_num_gates", 4))
+        if base_hidden % num_gates != 0:
+            base_hidden = ((base_hidden // num_gates) + 1) * num_gates
+        self.hidden_dim = base_hidden
+        self.num_gates = min(num_gates, self.hidden_dim)
+        self.chunk_dim = self.hidden_dim // self.num_gates
+        self.pre_norm = nn.LayerNorm(input_dim, eps=config.norm_eps)
+        self.gate_proj = nn.Linear(input_dim, self.hidden_dim)
+        self.signal_proj = nn.Linear(input_dim, self.hidden_dim)
+        self.head_gate_proj = nn.Linear(input_dim, self.num_gates)
+        dropout_p = getattr(config, "confidence_head_dropout", 0.0) or 0.0
+        self.dropout = nn.Dropout(dropout_p)
+        self.out_proj = nn.Linear(self.hidden_dim, 1, bias=False)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        hidden = self.pre_norm(hidden)
+        fine_gate = torch.sigmoid(self.gate_proj(hidden))
+        signal = F.silu(self.signal_proj(hidden))
+        gated = fine_gate * signal
+
+        if self.num_gates > 1:
+            batch = gated.size(0)
+            gated = gated.view(batch, self.num_gates, self.chunk_dim)
+            coarse_gate = torch.sigmoid(self.head_gate_proj(hidden)).unsqueeze(-1)
+            gated = gated * coarse_gate
+            gated = gated.view(batch, self.hidden_dim)
+
+        gated = self.dropout(gated)
+        return self.out_proj(gated)
+
+
+class GatedConfidenceHeadV2(nn.Module):
+    """Lightweight gated head that modulates original hidden states."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        input_dim = config.n_embd
+        hidden_dim = max(input_dim // 2, 128)
+        self.pre_norm = nn.LayerNorm(input_dim, eps=config.norm_eps)
+        self.gate_proj = nn.Linear(input_dim, input_dim)
+        self.signal_proj = nn.Linear(input_dim, hidden_dim)
+        self.dropout = nn.Dropout(getattr(config, "confidence_head_dropout", 0.0) or 0.0)
+        self.out_proj = nn.Linear(hidden_dim, 1, bias=False)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        hidden = self.pre_norm(hidden)
+        gate = torch.sigmoid(self.gate_proj(hidden))
+        modulated = hidden * gate
+        signal = F.silu(self.signal_proj(modulated))
+        signal = self.dropout(signal)
+        return self.out_proj(signal)
+
+
+class GatedConfidenceHeadV3(nn.Module):
+    """Parallel GLU-style gated head with low-rank projections."""
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        input_dim = config.n_embd
+        hidden_dim = max(input_dim // 2, 128)
+        self.pre_norm = nn.LayerNorm(input_dim, eps=config.norm_eps)
+        self.gate_proj = nn.Linear(input_dim, hidden_dim, bias=False)
+        self.signal_proj = nn.Linear(input_dim, hidden_dim, bias=False)
+        self.dropout = nn.Dropout(getattr(config, "confidence_head_dropout", 0.0) or 0.0)
+        self.out_proj = nn.Linear(hidden_dim, 1, bias=False)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        hidden = self.pre_norm(hidden)
+        gate = torch.sigmoid(self.gate_proj(hidden))
+        signal = F.silu(self.signal_proj(hidden))
+        gated = gate * signal
+        gated = self.dropout(gated)
+        return self.out_proj(gated)
+
+
+class GatedPooling(nn.Module):
+    """Attention-based pooling that learns which positions are important.
+
+    Instead of simple mean pooling, this module learns attention weights
+    over all token positions to compute a weighted sum of hidden states.
+    """
+
+    def __init__(self, config: Config) -> None:
+        super().__init__()
+        input_dim = config.n_embd
+        # Project hidden state to scalar importance score
+        self.importance_proj = nn.Linear(input_dim, 1, bias=False)
+        # Optional: add a learnable temperature for sharper/softer attention
+        self.temperature = nn.Parameter(torch.ones(1))
+
+    def reset_parameters(self) -> None:
+        """Reset parameters for FSDP meta device materialization."""
+        # Initialize importance_proj with small values to start with uniform attention
+        nn.init.normal_(self.importance_proj.weight, mean=0.0, std=0.02)
+        # Reset temperature to 1.0
+        nn.init.ones_(self.temperature)
+
+    def forward(self, hidden_states: torch.Tensor, sequence_lengths: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        Args:
+            hidden_states: (B, T, D) - hidden states from transformer
+            sequence_lengths: (B,) - actual lengths of each sequence (for masking)
+
+        Returns:
+            pooled: (B, D) - attention-weighted pooled hidden states
+        """
+        B, T, D = hidden_states.shape
+
+        # Compute importance scores for each position: (B, T, 1)
+        importance_scores = self.importance_proj(hidden_states)  # (B, T, 1)
+        importance_scores = importance_scores / (self.temperature + 1e-8)
+
+        # Create mask for valid positions if sequence_lengths provided
+        if sequence_lengths is not None:
+            seq_lens = sequence_lengths.reshape(-1).to(hidden_states.device, dtype=torch.long)
+            seq_lens = torch.clamp(seq_lens, min=1, max=T)
+            # Create position indices: (1, T)
+            positions = torch.arange(T, device=hidden_states.device).unsqueeze(0)
+            # Mask: (B, T) - True for valid tokens
+            valid_mask = positions < seq_lens.unsqueeze(1)
+            # Apply mask: set invalid positions to -inf before softmax
+            importance_scores = importance_scores.squeeze(-1)  # (B, T)
+            importance_scores = importance_scores.masked_fill(~valid_mask, float("-inf"))
+        else:
+            importance_scores = importance_scores.squeeze(-1)  # (B, T)
+
+        # Softmax to get attention weights: (B, T)
+        attention_weights = F.softmax(importance_scores, dim=-1)
+
+        # Handle edge case where all positions are masked (shouldn't happen, but be safe)
+        attention_weights = torch.nan_to_num(attention_weights, nan=0.0)
+
+        # Weighted sum: (B, T, 1) * (B, T, D) -> sum over T -> (B, D)
+        pooled = (attention_weights.unsqueeze(-1) * hidden_states).sum(dim=1)
+
+        return pooled
 
 
 class Block(nn.Module):
@@ -350,8 +601,9 @@ class CausalSelfAttention(nn.Module):
             (config.n_head + 2 * config.n_query_groups) * config.head_size,  # support for grouped/multi queries
             bias=config.bias or config.attn_bias,
         )
-        # output projection
-        self.proj = nn.Linear(config.head_size * config.n_head, config.n_embd, bias=config.bias)
+        # output projection - use attn_out_bias if specified, otherwise use general bias
+        out_bias = config.attn_out_bias if config.attn_out_bias is not None else config.bias
+        self.proj = nn.Linear(config.head_size * config.n_head, config.n_embd, bias=out_bias)
         # disabled by default
         self.kv_cache: Optional[KVCache] = None
         self.apply_sliding_window_attention = False
@@ -500,7 +752,11 @@ class CausalSelfAttention(nn.Module):
         y = y.reshape(B, T, head_size * n_head)
 
         # Output projection.
-        return self.proj(y)  # (B, T, C)
+        y = self.proj(y)  # (B, T, C)
+        # Apply residual dropout if configured (Seed-OSS)
+        if self.config.residual_dropout > 0.0 and self.training:
+            y = F.dropout(y, p=self.config.residual_dropout, training=True)
+        return y
 
     def scaled_dot_product_attention(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: Optional[torch.Tensor] = None
@@ -724,7 +980,11 @@ class LLaMAMLP(nn.Module):
         x_fc_1 = self.fc_1(x)
         x_fc_2 = self.fc_2(x)
         x = F.silu(x_fc_1) * x_fc_2
-        return self.proj(x)
+        x = self.proj(x)
+        # Apply residual dropout if configured (Seed-OSS)
+        if self.config.residual_dropout > 0.0 and self.training:
+            x = F.dropout(x, p=self.config.residual_dropout, training=True)
+        return x
 
 
 class GemmaMLP(LLaMAMLP):
